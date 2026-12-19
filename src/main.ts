@@ -1,14 +1,19 @@
 import { App, Modal, Plugin, PluginSettingTab, Setting } from "obsidian";
 import { DjvuView, VIEW_TYPE, type SavedPosition } from "./view";
+import type { SidebarTab } from "./sidebar";
 
 interface Settings {
 	invertInDarkTheme: boolean;
 	rememberPosition: boolean;
+	sidebarOpen: boolean;
+	sidebarTab: SidebarTab;
 }
 
 const DEFAULT_SETTINGS: Settings = {
 	invertInDarkTheme: true,
 	rememberPosition: true,
+	sidebarOpen: false,
+	sidebarTab: "contents",
 };
 
 const MAX_POSITIONS = 200;
@@ -49,6 +54,7 @@ export default class DjvuPlugin extends Plugin {
 		withView("zoom-in", "Zoom in", (view) => view.zoomIn());
 		withView("zoom-out", "Zoom out", (view) => view.zoomOut());
 		withView("fit-width", "Fit width", (view) => view.fit());
+		withView("toggle-sidebar", "Toggle contents and thumbnails", (view) => view.toggleSidebar());
 
 		this.addSettingTab(new DjvuSettingTab(this.app, this));
 	}
@@ -65,6 +71,13 @@ export default class DjvuPlugin extends Plugin {
 			paths.sort((a, b) => this.positions[a].time - this.positions[b].time);
 			for (const old of paths.slice(0, paths.length - MAX_POSITIONS)) delete this.positions[old];
 		}
+		void this.persist();
+	}
+
+	/** Remember whether the sidebar is open and which tab it shows, for every file. */
+	saveSidebar(change: { open?: boolean; tab?: SidebarTab }): void {
+		if (change.open !== undefined) this.settings.sidebarOpen = change.open;
+		if (change.tab !== undefined) this.settings.sidebarTab = change.tab;
 		void this.persist();
 	}
 

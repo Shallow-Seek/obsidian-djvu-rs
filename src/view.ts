@@ -1,6 +1,8 @@
 import { FileView, Notice, TFile, WorkspaceLeaf, debounce, setIcon } from "obsidian";
 import { openDocument, type WasmDocument, type WasmPage } from "./decoder";
 import { buildTextLayer, wordBoxes, type Box, type Zone } from "./textlayer";
+import { readOutline } from "./outline";
+import { Sidebar, type SidebarTab } from "./sidebar";
 import type DjvuPlugin from "./main";
 
 export const VIEW_TYPE = "djvu-rs-view";
@@ -67,7 +69,10 @@ export class DjvuView extends FileView {
 	private slots: PageSlot[] = [];
 	private scroller!: HTMLElement;
 	private pagesEl!: HTMLElement;
-	private pageLabel!: HTMLElement;
+	private pageBox!: HTMLElement;
+	private pageInput!: HTMLInputElement;
+	private pageTotal!: HTMLElement;
+	private sidebar!: Sidebar;
 	private zoom = 1;
 	private fitWidth = true;
 	private visible = new Set<number>();
@@ -101,14 +106,27 @@ export class DjvuView extends FileView {
 	async onOpen(): Promise<void> {
 		this.contentEl.empty();
 		this.contentEl.addClass("djvu-rs-view");
+		this.sidebar = new Sidebar(
+			this.contentEl,
+			{
+				goTo: (page) => this.scrollToPage(page + 1),
+				drawThumbnail: (page, width) => this.drawThumbnail(page, width),
+				pageSize: (page) => this.slots[page] ?? { w: 612, h: 792 },
+				tabChanged: (tab) => this.plugin.saveSidebar({ tab }),
+			},
+			this.plugin.settings.sidebarTab,
+		);
 		this.scroller = this.contentEl.createDiv({ cls: "djvu-rs-scroller" });
 		this.scroller.tabIndex = 0;
 		this.pagesEl = this.scroller.createDiv({ cls: "djvu-rs-pages" });
-		this.pageLabel = this.contentEl.createDiv({ cls: "djvu-rs-page-label" });
+		this.setSidebarOpen(this.plugin.settings.sidebarOpen);
 
+		// Obsidian adds each action to the left of the ones before it.
 		this.addAction("maximize", "Fit width", () => this.setFitWidth());
 		this.addAction("zoom-in", "Zoom in", () => this.zoomBy(1.2));
 		this.addAction("zoom-out", "Zoom out", () => this.zoomBy(1 / 1.2));
+		this.addAction("sidebar-left", "Contents and thumbnails", () => this.toggleSidebar());
+		this.buildPageBox();
 
 		this.registerDomEvent(this.scroller, "scroll", () => this.onScroll());
 		this.registerDomEvent(document, "selectionchange", () => this.paintSoon());
@@ -141,14 +159,15 @@ export class DjvuView extends FileView {
 	async onLoadFile(file: TFile): Promise<void> {
 		const token = ++this.loadToken;
 		this.release();
-		this.pageLabel.setText("Loading…");
+		this.pagesEl.createDiv({ cls: "djvu-rs-loading", text: "Loading…" });
 		let doc: WasmDocument;
+		let bytes: ArrayBuffer;
 		try {
-			const bytes = await this.app.vault.readBinary(file);
+			bytes = await this.app.vault.readBinary(file);
 			doc = await openDocument(bytes);
 		} catch (error) {
 			if (token !== this.loadToken) return;
-			this.pageLabel.setText("");
+			this.pagesEl.empty();
 			this.pagesEl.createDiv({ cls: "djvu-rs-error", text: `Cannot open ${file.name}: ${error}` });
 			return;
 		}
@@ -158,6 +177,15 @@ export class DjvuView extends FileView {
 		}
 		this.doc = doc;
 		this.buildSlots();
+		let outline: ReturnType<typeof readOutline> = [];
+		try {
+			outline = readOutline(new Uint8Array(bytes), this.slots.length);
+		} catch (error) {
+			console.error("djvu-rs: table of contents", error);
+		}
+		this.sidebar.load(outline, this.slots.length);
+		this.pageTotal.setText(`of ${this.slots.length}`);
+		this.pageBox.toggleClass("djvu-rs-hidden", false);
 		const saved = this.plugin.positionFor(file.path);
 		this.fitWidth = !saved || saved.zoom === null;
 		this.applyZoom(this.fitWidth || !saved?.zoom ? this.fitZoom() : saved.zoom);
@@ -230,7 +258,8 @@ export class DjvuView extends FileView {
 		this.doc?.free();
 		this.doc = null;
 		this.pagesEl?.empty();
-		this.pageLabel?.setText("");
+		this.sidebar?.clear();
+		this.pageBox?.toggleClass("djvu-rs-hidden", true);
 	}
 
 	private pageText(page: number): string {
@@ -307,6 +336,7 @@ export class DjvuView extends FileView {
 		const slot = this.slots[Math.min(this.slots.length, Math.max(1, page)) - 1];
 		if (!slot) return;
 		this.scroller.scrollTop = slot.el.offsetTop + within * slot.el.offsetHeight;
+		this.updateCurrentPage();
 	}
 
 	private onScroll(): void {
@@ -318,7 +348,10 @@ export class DjvuView extends FileView {
 		const at = this.pageAt(this.scroller.scrollTop + this.scroller.clientHeight / 3);
 		if (!at) return;
 		this.currentPage = at.index + 1;
-		this.pageLabel.setText(`${this.currentPage} / ${this.slots.length}`);
+		if (this.pageInput.ownerDocument.activeElement !== this.pageInput) {
+			this.pageInput.value = String(this.currentPage);
+		}
+		this.sidebar.markCurrent(at.index);
 	}
 
 	private saveSoon = debounce(() => {
@@ -419,6 +452,71 @@ export class DjvuView extends FileView {
 				}
 			}
 		});
+	}
+
+	// ---------- title bar and sidebar ----------
+
+	/** The page number box, in the title bar left of the buttons. */
+	private buildPageBox(): void {
+		const actions = this.containerEl.querySelector(".view-actions") ?? this.contentEl;
+		this.pageBox = createDiv({ cls: "djvu-rs-page-box djvu-rs-hidden" });
+		actions.prepend(this.pageBox);
+		this.pageInput = this.pageBox.createEl("input", { type: "text", cls: "djvu-rs-page-input" });
+		this.pageInput.setAttribute("aria-label", "Page");
+		this.pageInput.inputMode = "numeric";
+		this.pageTotal = this.pageBox.createSpan({ cls: "djvu-rs-page-total" });
+		this.registerDomEvent(this.pageInput, "focus", () => this.pageInput.select());
+		this.registerDomEvent(this.pageInput, "keydown", (event: KeyboardEvent) => {
+			if (event.key === "Enter") {
+				event.preventDefault();
+				const page = Number(this.pageInput.value.trim());
+				if (Number.isInteger(page) && page >= 1 && page <= this.slots.length) this.scrollToPage(page);
+				this.pageInput.blur();
+			} else if (event.key === "Escape") {
+				this.pageInput.blur();
+			}
+		});
+		this.registerDomEvent(this.pageInput, "blur", () => {
+			this.pageInput.value = String(this.currentPage);
+			this.scroller.focus({ preventScroll: true });
+		});
+	}
+
+	toggleSidebar(): void {
+		const open = !this.contentEl.hasClass("djvu-rs-with-sidebar");
+		this.setSidebarOpen(open);
+		this.plugin.saveSidebar({ open });
+	}
+
+	private setSidebarOpen(open: boolean): void {
+		this.contentEl.toggleClass("djvu-rs-with-sidebar", open);
+		if (open) this.sidebar.markCurrent(this.currentPage - 1, true);
+	}
+
+	/** A page drawn small, at an exact scale of its resolution (see renderDpi). */
+	private drawThumbnail(index: number, width: number): HTMLCanvasElement | null {
+		if (!this.doc || !this.slots[index]) return null;
+		const slot = this.slots[index];
+		let page: WasmPage | null = null;
+		try {
+			page = this.doc.page(index);
+			const ratio = window.devicePixelRatio || 1;
+			const dpi = renderDpi(page.dpi() || 300, (72 * width * ratio) / slot.w, slot.w * slot.h);
+			const w = page.width_at(dpi);
+			const h = page.height_at(dpi);
+			const pixels = page.render(dpi);
+			if (pixels.length !== w * h * 4) return null;
+			const canvas = createEl("canvas", { cls: "djvu-rs-thumb-canvas" });
+			canvas.width = w;
+			canvas.height = h;
+			canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(pixels), w, h), 0, 0);
+			return canvas;
+		} catch (error) {
+			console.error(`djvu-rs: thumbnail ${index + 1}`, error);
+			return null;
+		} finally {
+			page?.free();
+		}
 	}
 
 	// ---------- selection ----------
