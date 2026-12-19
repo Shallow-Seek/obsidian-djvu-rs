@@ -34,12 +34,15 @@
 	height: 100%;
 }
 
+/* Dark pages: invert(0.88) turns white paper into #1f1f1f, a soft grey rather
+   than pure black (Book Companion Reader's dark paper); hue-rotate puts colours
+   back. The page backgrounds match it, so blank and loading pages agree. */
 .theme-dark .djvu-rs-invert .djvu-rs-page {
-	background: #000;
+	background: #1f1f1f;
 }
 
 .theme-dark .djvu-rs-invert .djvu-rs-canvas {
-	filter: invert(1) hue-rotate(180deg);
+	filter: invert(0.88) hue-rotate(180deg);
 }
 
 /* The OCR words: invisible, but selectable exactly where they are printed. */
@@ -232,7 +235,7 @@
 }
 
 .theme-dark .djvu-rs-invert .djvu-rs-thumb-frame {
-	background: #000;
+	background: #1f1f1f;
 }
 
 .djvu-rs-thumb:hover .djvu-rs-thumb-frame {
@@ -251,7 +254,7 @@
 }
 
 .theme-dark .djvu-rs-invert .djvu-rs-thumb-canvas {
-	filter: invert(1) hue-rotate(180deg);
+	filter: invert(0.88) hue-rotate(180deg);
 }
 
 .djvu-rs-thumb-label {
