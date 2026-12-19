@@ -1,0 +1,418 @@
+import { FileView, Notice, TFile, WorkspaceLeaf, debounce, setIcon } from "obsidian";
+import { openDocument, type WasmDocument, type WasmPage } from "./decoder";
+import { buildTextLayer, type Zone } from "./textlayer";
+import type DjvuPlugin from "./main";
+
+export const VIEW_TYPE = "djvu-rs-view";
+
+const PAGE_GAP = 12; // CSS px between pages
+const SIDE_PAD = 16; // CSS px left and right of the widest page in fit-width
+const MIN_ZOOM = 0.1;
+const MAX_ZOOM = 8;
+const MAX_RENDER_PIXELS = 24e6; // a bigger page is drawn at lower resolution
+const KEEP_RENDERED = 4; // pages kept drawn on each side of the visible ones
+
+interface PageSlot {
+	el: HTMLElement;
+	canvas: HTMLCanvasElement | null;
+	text: HTMLElement;
+	/** Page size in points (1/72 in). */
+	w: number;
+	h: number;
+	/** Zoom the page was last drawn at; 0 when not drawn. */
+	drawn: number;
+}
+
+export interface SavedPosition {
+	page: number;
+	/** Fraction of the page above the top of the view. */
+	within: number;
+	/** null for fit width. */
+	zoom: number | null;
+}
+
+export class DjvuView extends FileView {
+	plugin: DjvuPlugin;
+	doc: WasmDocument | null = null;
+	/** The 1-based page at the top of the view (read by other plugins). */
+	currentPage = 1;
+	/** Text access in the shape other plugins expect from a DjVu view. */
+	engine = {
+		getPageText: async (page: number): Promise<string> => this.pageText(page),
+	};
+
+	private pages: WasmPage[] = [];
+	private slots: PageSlot[] = [];
+	private scroller!: HTMLElement;
+	private pagesEl!: HTMLElement;
+	private pageLabel!: HTMLElement;
+	private zoom = 1;
+	private fitWidth = true;
+	private visible = new Set<number>();
+	private observer: IntersectionObserver | null = null;
+	private resizeObserver: ResizeObserver | null = null;
+	private drawTimer = 0;
+	private loadToken = 0;
+
+	constructor(leaf: WorkspaceLeaf, plugin: DjvuPlugin) {
+		super(leaf);
+		this.plugin = plugin;
+		this.allowNoFile = false;
+	}
+
+	getViewType(): string {
+		return VIEW_TYPE;
+	}
+
+	getDisplayText(): string {
+		return this.file ? this.file.basename : "DjVu";
+	}
+
+	getIcon(): string {
+		return "book-open";
+	}
+
+	canAcceptExtension(extension: string): boolean {
+		return extension === "djvu" || extension === "djv";
+	}
+
+	async onOpen(): Promise<void> {
+		this.contentEl.empty();
+		this.contentEl.addClass("djvu-rs-view");
+		this.scroller = this.contentEl.createDiv({ cls: "djvu-rs-scroller" });
+		this.scroller.tabIndex = 0;
+		this.pagesEl = this.scroller.createDiv({ cls: "djvu-rs-pages" });
+		this.pageLabel = this.contentEl.createDiv({ cls: "djvu-rs-page-label" });
+
+		this.addAction("maximize", "Fit width", () => this.setFitWidth());
+		this.addAction("zoom-in", "Zoom in", () => this.zoomBy(1.2));
+		this.addAction("zoom-out", "Zoom out", () => this.zoomBy(1 / 1.2));
+
+		this.registerDomEvent(this.scroller, "scroll", () => this.onScroll());
+		this.registerDomEvent(
+			this.scroller,
+			"wheel",
+			(event: WheelEvent) => {
+				if (!event.ctrlKey && !event.metaKey) return;
+				event.preventDefault();
+				this.zoomBy(Math.exp(-event.deltaY * 0.002), event);
+			},
+			{ passive: false },
+		);
+		this.resizeObserver = new ResizeObserver(() => {
+			if (this.fitWidth && this.slots.length) this.applyZoom(this.fitZoom());
+		});
+		this.resizeObserver.observe(this.scroller);
+		this.applyInvert();
+	}
+
+	async onClose(): Promise<void> {
+		this.resizeObserver?.disconnect();
+		this.resizeObserver = null;
+		this.release();
+	}
+
+	async onLoadFile(file: TFile): Promise<void> {
+		const token = ++this.loadToken;
+		this.release();
+		this.pageLabel.setText("Loading…");
+		let doc: WasmDocument;
+		try {
+			const bytes = await this.app.vault.readBinary(file);
+			doc = await openDocument(bytes);
+		} catch (error) {
+			if (token !== this.loadToken) return;
+			this.pageLabel.setText("");
+			this.pagesEl.createDiv({ cls: "djvu-rs-error", text: `Cannot open ${file.name}: ${error}` });
+			return;
+		}
+		if (token !== this.loadToken) {
+			doc.free();
+			return;
+		}
+		this.doc = doc;
+		this.buildSlots();
+		const saved = this.plugin.positionFor(file.path);
+		this.fitWidth = !saved || saved.zoom === null;
+		this.applyZoom(this.fitWidth || !saved?.zoom ? this.fitZoom() : saved.zoom);
+		if (saved) this.scrollToPage(saved.page, saved.within);
+		this.updateCurrentPage();
+	}
+
+	async onUnloadFile(file: TFile): Promise<void> {
+		this.savePosition(file.path);
+		this.release();
+	}
+
+	/** Called by the plugin when the invert setting or theme changes. */
+	applyInvert(): void {
+		this.contentEl.toggleClass("djvu-rs-invert", this.plugin.settings.invertInDarkTheme);
+	}
+
+	// ---------- pages ----------
+
+	private page(index: number): WasmPage {
+		let page = this.pages[index];
+		if (!page) {
+			page = this.doc!.page(index);
+			this.pages[index] = page;
+		}
+		return page;
+	}
+
+	private buildSlots(): void {
+		const doc = this.doc!;
+		const count = doc.page_count();
+		this.pagesEl.empty();
+		this.slots = [];
+		this.observer?.disconnect();
+		this.observer = new IntersectionObserver((entries) => this.onIntersect(entries), {
+			root: this.scroller,
+			rootMargin: "50% 0px",
+		});
+		for (let i = 0; i < count; i++) {
+			let w = 612;
+			let h = 792;
+			try {
+				const page = doc.page(i);
+				w = page.width_at(72) || w;
+				h = page.height_at(72) || h;
+				// Only the size is needed now; pages are opened again when drawn.
+				page.free();
+			} catch (error) {
+				console.error(`djvu-rs: page ${i + 1}`, error);
+			}
+			const el = this.pagesEl.createDiv({ cls: "djvu-rs-page" });
+			el.dataset.page = String(i);
+			el.style.marginBottom = `${PAGE_GAP}px`;
+			const text = el.createDiv({ cls: "djvu-rs-text" });
+			this.slots.push({ el, canvas: null, text, w, h, drawn: 0 });
+			this.observer.observe(el);
+		}
+	}
+
+	private release(): void {
+		window.clearTimeout(this.drawTimer);
+		this.drawTimer = 0;
+		this.observer?.disconnect();
+		this.observer = null;
+		this.visible.clear();
+		for (const page of this.pages) page?.free();
+		this.pages = [];
+		this.slots = [];
+		this.doc?.free();
+		this.doc = null;
+		this.pagesEl?.empty();
+		this.pageLabel?.setText("");
+	}
+
+	private pageText(page: number): string {
+		if (!this.doc || page < 1 || page > this.slots.length) return "";
+		try {
+			return this.page(page - 1).text() ?? "";
+		} catch (error) {
+			console.error("djvu-rs: text", error);
+			return "";
+		}
+	}
+
+	// ---------- zoom ----------
+
+	private fitZoom(): number {
+		const widest = Math.max(...this.slots.map((s) => s.w), 1);
+		const avail = Math.max(this.scroller.clientWidth - 2 * SIDE_PAD, 100);
+		return avail / widest;
+	}
+
+	private setFitWidth(): void {
+		this.fitWidth = true;
+		this.applyZoom(this.fitZoom());
+	}
+
+	private zoomBy(factor: number, anchor?: MouseEvent): void {
+		if (!this.slots.length) return;
+		this.fitWidth = false;
+		this.applyZoom(this.zoom * factor, anchor);
+	}
+
+	/** Resize every page for `zoom`, keeping the point under `anchor` (or the top) still. */
+	private applyZoom(zoom: number, anchor?: MouseEvent): void {
+		zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+		const rect = this.scroller.getBoundingClientRect();
+		const ax = anchor ? anchor.clientX - rect.left : 0;
+		const ay = anchor ? anchor.clientY - rect.top : 0;
+		const ratio = zoom / this.zoom;
+		const x = (this.scroller.scrollLeft + ax) * ratio - ax;
+		// Vertical gaps do not scale, so keep the page under the anchor instead.
+		const keep = this.pageAt(this.scroller.scrollTop + ay);
+		this.zoom = zoom;
+		for (const slot of this.slots) {
+			slot.el.style.width = `${slot.w * zoom}px`;
+			slot.el.style.height = `${slot.h * zoom}px`;
+		}
+		if (keep) {
+			const el = this.slots[keep.index].el;
+			this.scroller.scrollTop = el.offsetTop + keep.within * el.offsetHeight - ay;
+		}
+		this.scroller.scrollLeft = x;
+		this.scheduleDraw();
+	}
+
+	// ---------- scrolling ----------
+
+	/** The page at a scroll offset, and how far down it the offset falls. */
+	private pageAt(y: number): { index: number; within: number } | null {
+		const slots = this.slots;
+		if (!slots.length) return null;
+		let lo = 0;
+		let hi = slots.length - 1;
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >> 1;
+			if (slots[mid].el.offsetTop <= y) lo = mid;
+			else hi = mid - 1;
+		}
+		const el = slots[lo].el;
+		const within = Math.min(1, Math.max(0, (y - el.offsetTop) / Math.max(el.offsetHeight, 1)));
+		return { index: lo, within };
+	}
+
+	private scrollToPage(page: number, within = 0): void {
+		const slot = this.slots[Math.min(this.slots.length, Math.max(1, page)) - 1];
+		if (!slot) return;
+		this.scroller.scrollTop = slot.el.offsetTop + within * slot.el.offsetHeight;
+	}
+
+	private onScroll(): void {
+		this.updateCurrentPage();
+		this.saveSoon();
+	}
+
+	private updateCurrentPage(): void {
+		const at = this.pageAt(this.scroller.scrollTop + this.scroller.clientHeight / 3);
+		if (!at) return;
+		this.currentPage = at.index + 1;
+		this.pageLabel.setText(`${this.currentPage} / ${this.slots.length}`);
+	}
+
+	private saveSoon = debounce(() => {
+		if (this.file) this.savePosition(this.file.path);
+	}, 800, true);
+
+	private savePosition(path: string): void {
+		const at = this.pageAt(this.scroller.scrollTop);
+		if (!at) return;
+		this.plugin.savePosition(path, {
+			page: at.index + 1,
+			within: at.within,
+			zoom: this.fitWidth ? null : this.zoom,
+		});
+	}
+
+	// ---------- drawing ----------
+
+	private onIntersect(entries: IntersectionObserverEntry[]): void {
+		for (const entry of entries) {
+			const index = Number((entry.target as HTMLElement).dataset.page);
+			if (entry.isIntersecting) this.visible.add(index);
+			else this.visible.delete(index);
+		}
+		this.scheduleDraw();
+	}
+
+	private scheduleDraw(): void {
+		if (this.drawTimer) return;
+		this.drawTimer = window.setTimeout(() => {
+			this.drawTimer = 0;
+			this.drawNext();
+		}, 16);
+	}
+
+	/** Draw one stale visible page, nearest the current page first, then yield. */
+	private drawNext(): void {
+		if (!this.doc) return;
+		const current = this.currentPage - 1;
+		const stale = [...this.visible]
+			.filter((i) => this.slots[i] && this.slots[i].drawn !== this.zoom)
+			.sort((a, b) => Math.abs(a - current) - Math.abs(b - current));
+		if (stale.length) {
+			this.draw(stale[0]);
+			if (stale.length > 1) this.scheduleDraw();
+		}
+		this.dropFarPages();
+	}
+
+	private draw(index: number): void {
+		const slot = this.slots[index];
+		const page = this.page(index);
+		const ratio = window.devicePixelRatio || 1;
+		let dpi = Math.max(1, Math.round(72 * this.zoom * ratio));
+		const area = slot.w * slot.h * (dpi / 72) ** 2;
+		if (area > MAX_RENDER_PIXELS) dpi = Math.max(1, Math.floor(dpi * Math.sqrt(MAX_RENDER_PIXELS / area)));
+		try {
+			const width = page.width_at(dpi);
+			const height = page.height_at(dpi);
+			const pixels = page.render(dpi);
+			if (pixels.length !== width * height * 4) throw new Error("unexpected raster size");
+			const canvas = slot.canvas ?? createEl("canvas", { cls: "djvu-rs-canvas" });
+			canvas.width = width;
+			canvas.height = height;
+			canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
+			if (!slot.canvas) {
+				slot.el.insertBefore(canvas, slot.text);
+				slot.canvas = canvas;
+			}
+			const json = page.text_zones_json(dpi);
+			const zones: Zone[] = json ? JSON.parse(json) : [];
+			buildTextLayer(slot.text, zones, (slot.w * this.zoom) / width, slot.w * this.zoom);
+			slot.drawn = this.zoom;
+		} catch (error) {
+			console.error(`djvu-rs: page ${index + 1}`, error);
+			slot.drawn = this.zoom;
+			slot.text.empty();
+			const msg = slot.text.createDiv({ cls: "djvu-rs-error" });
+			setIcon(msg.createSpan(), "alert-triangle");
+			msg.createSpan({ text: ` Page ${index + 1} could not be drawn: ${error}` });
+		}
+	}
+
+	/** Free the rasters of pages far from the visible ones. */
+	private dropFarPages(): void {
+		if (!this.visible.size) return;
+		const lo = Math.min(...this.visible) - KEEP_RENDERED;
+		const hi = Math.max(...this.visible) + KEEP_RENDERED;
+		this.slots.forEach((slot, i) => {
+			if ((i < lo || i > hi) && slot.canvas) {
+				slot.canvas.remove();
+				slot.canvas = null;
+				slot.text.empty();
+				slot.drawn = 0;
+				if (this.pages[i]) {
+					this.pages[i].free();
+					delete this.pages[i];
+				}
+			}
+		});
+	}
+
+	get pageCount(): number {
+		return this.slots.length;
+	}
+
+	/** Scroll to a 1-based page. */
+	goToPage(page: number): void {
+		if (page >= 1 && page <= this.slots.length) this.scrollToPage(page);
+		else new Notice("No such page");
+	}
+
+	zoomIn(): void {
+		this.zoomBy(1.2);
+	}
+
+	zoomOut(): void {
+		this.zoomBy(1 / 1.2);
+	}
+
+	fit(): void {
+		this.setFitWidth();
+	}
+}

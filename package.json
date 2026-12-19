@@ -1,0 +1,23 @@
+{
+  "name": "obsidian-djvu-rs",
+  "version": "0.1.0",
+  "description": "DjVu reader for Obsidian built on the djvu-rs WebAssembly decoder, with a text layer that lines up with the scan.",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "builtin-modules": "^4.0.0",
+    "esbuild": "^0.25.0",
+    "obsidian": "latest",
+    "tslib": "^2.6.0",
+    "typescript": "^5.6.0"
+  },
+  "dependencies": {
+    "djvu-rs": "0.46.0"
+  }
+}

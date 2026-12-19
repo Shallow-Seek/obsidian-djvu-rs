@@ -1,0 +1,9 @@
+{
+	"id": "djvu-rs-reader",
+	"name": "DjVu Reader (djvu-rs)",
+	"version": "0.1.0",
+	"minAppVersion": "1.5.0",
+	"description": "Read DjVu files with the djvu-rs WebAssembly decoder. Selected text lines up with the words on the scan.",
+	"author": "Shallow-Seek",
+	"isDesktopOnly": false
+}
