@@ -3,6 +3,7 @@ import { openDocument, type WasmDocument, type WasmPage } from "./decoder";
 import { buildTextLayer, wordBoxes, type Box, type Zone } from "./textlayer";
 import { readOutline } from "./outline";
 import { Sidebar, type SidebarTab } from "./sidebar";
+import { bands, findInPage, foldQuery, indexPage, type Hit, type PageWords } from "./search";
 import type DjvuPlugin from "./main";
 
 export const VIEW_TYPE = "djvu-rs-view";
@@ -18,6 +19,8 @@ interface PageSlot {
 	el: HTMLElement;
 	canvas: HTMLCanvasElement | null;
 	text: HTMLElement;
+	/** Search matches. */
+	hits: HTMLElement;
 	/** Selection highlights, drawn from the words' boxes. */
 	marks: HTMLElement;
 	/** Page size in points (1/72 in). */
@@ -82,6 +85,20 @@ export class DjvuView extends FileView {
 	private drawTimer = 0;
 	private loadToken = 0;
 
+	private searchEl!: HTMLElement;
+	private searchInput!: HTMLInputElement;
+	private searchCount!: HTMLElement;
+	/** Each page's words for searching, read on first search. */
+	private words: (PageWords | undefined)[] = [];
+	private hits: Hit[] = [];
+	/** Indices into `hits` of each page's matches. */
+	private hitsByPage = new Map<number, number[]>();
+	private currentHit = -1;
+	private searchedQuery = "";
+	private searchDone = true;
+	private searchToken = 0;
+	private searchTimer = 0;
+
 	constructor(leaf: WorkspaceLeaf, plugin: DjvuPlugin) {
 		super(leaf);
 		this.plugin = plugin;
@@ -126,12 +143,15 @@ export class DjvuView extends FileView {
 		this.addAction("maximize", "Fit width", () => this.setFitWidth());
 		this.addAction("zoom-in", "Zoom in", () => this.zoomBy(1.2));
 		this.addAction("zoom-out", "Zoom out", () => this.zoomBy(1 / 1.2));
+		this.addAction("search", "Search in file", () => this.openSearch());
 		this.buildSidebarButton();
 		this.buildPageBox();
+		this.buildSearch();
 
 		this.registerDomEvent(this.scroller, "scroll", () => this.onScroll());
 		this.registerDomEvent(document, "selectionchange", () => this.paintSoon());
 		this.registerDomEvent(this.scroller, "mouseup", () => this.snapToWords());
+		this.registerDomEvent(this.contentEl, "keydown", (event: KeyboardEvent) => this.onKey(event));
 		this.registerDomEvent(
 			this.scroller,
 			"wheel",
@@ -152,6 +172,7 @@ export class DjvuView extends FileView {
 	async onClose(): Promise<void> {
 		if (this.paintFrame) window.cancelAnimationFrame(this.paintFrame);
 		this.paintFrame = 0;
+		window.clearTimeout(this.searchTimer);
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
 		this.release();
@@ -240,9 +261,10 @@ export class DjvuView extends FileView {
 			const el = this.pagesEl.createDiv({ cls: "djvu-rs-page" });
 			el.dataset.page = String(i);
 			el.style.marginBottom = `${PAGE_GAP}px`;
+			const hits = el.createDiv({ cls: "djvu-rs-hits" });
 			const marks = el.createDiv({ cls: "djvu-rs-marks" });
 			const text = el.createDiv({ cls: "djvu-rs-text" });
-			this.slots.push({ el, canvas: null, text, marks, w, h, drawn: 0 });
+			this.slots.push({ el, canvas: null, text, hits, marks, w, h, drawn: 0 });
 			this.observer.observe(el);
 		}
 	}
@@ -253,6 +275,8 @@ export class DjvuView extends FileView {
 		this.observer?.disconnect();
 		this.observer = null;
 		this.visible.clear();
+		this.clearSearch();
+		this.words = [];
 		for (const page of this.pages) page?.free();
 		this.pages = [];
 		this.slots = [];
@@ -417,13 +441,14 @@ export class DjvuView extends FileView {
 			canvas.height = height;
 			canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
 			if (!slot.canvas) {
-				slot.el.insertBefore(canvas, slot.marks);
+				slot.el.insertBefore(canvas, slot.hits);
 				slot.canvas = canvas;
 			}
 			const json = page.text_zones_json(dpi);
 			const zones: Zone[] = json ? JSON.parse(json) : [];
 			buildTextLayer(slot.text, zones, (slot.w * this.zoom) / width, slot.w * this.zoom);
 			slot.drawn = this.zoom;
+			this.paintHits(index);
 			this.paintSoon();
 		} catch (error) {
 			console.error(`djvu-rs: page ${index + 1}`, error);
@@ -445,6 +470,7 @@ export class DjvuView extends FileView {
 				slot.canvas.remove();
 				slot.canvas = null;
 				slot.text.empty();
+				slot.hits.empty();
 				slot.marks.empty();
 				slot.drawn = 0;
 				if (this.pages[i]) {
@@ -540,6 +566,226 @@ export class DjvuView extends FileView {
 			return null;
 		} finally {
 			page?.free();
+		}
+	}
+
+	// ---------- search ----------
+
+	/** The search box, floating at the top right of the pages. */
+	private buildSearch(): void {
+		this.searchEl = this.contentEl.createDiv({ cls: "djvu-rs-search djvu-rs-hidden" });
+		this.searchInput = this.searchEl.createEl("input", {
+			type: "text",
+			cls: "djvu-rs-search-input",
+			attr: { placeholder: "Search", "aria-label": "Search in file", spellcheck: "false" },
+		});
+		this.searchCount = this.searchEl.createSpan({ cls: "djvu-rs-search-count" });
+		const button = (icon: string, label: string, action: () => void) => {
+			const b = this.searchEl.createEl("button", { cls: "clickable-icon", attr: { "aria-label": label } });
+			setIcon(b, icon);
+			this.registerDomEvent(b, "click", action);
+		};
+		button("chevron-up", "Previous match (Shift+Enter)", () => this.stepHit(-1));
+		button("chevron-down", "Next match (Enter)", () => this.stepHit(1));
+		button("x", "Close (Esc)", () => this.closeSearch());
+		this.registerDomEvent(this.searchInput, "input", () => {
+			window.clearTimeout(this.searchTimer);
+			this.searchTimer = window.setTimeout(() => this.runSearch(), 200);
+		});
+		this.registerDomEvent(this.searchInput, "keydown", (event: KeyboardEvent) => {
+			if (event.key === "Enter") {
+				event.preventDefault();
+				if (foldQuery(this.searchInput.value) !== this.searchedQuery) this.runSearch();
+				else this.stepHit(event.shiftKey ? -1 : 1);
+			} else if (event.key === "Escape") {
+				event.preventDefault();
+				this.closeSearch();
+			}
+		});
+	}
+
+	/** Ctrl/Cmd+F or / opens the search box; n and N step through matches. */
+	private onKey(event: KeyboardEvent): void {
+		const mod = event.ctrlKey || event.metaKey;
+		if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+			event.preventDefault();
+			event.stopPropagation();
+			this.openSearch();
+			return;
+		}
+		if (event.target !== this.scroller || mod || event.altKey) return;
+		if (event.key === "/") {
+			event.preventDefault();
+			this.openSearch();
+		} else if ((event.key === "n" || event.key === "N") && this.hits.length) {
+			event.preventDefault();
+			this.stepHit(event.key === "n" ? 1 : -1);
+		}
+	}
+
+	openSearch(): void {
+		if (!this.doc) return;
+		this.searchEl.removeClass("djvu-rs-hidden");
+		this.searchInput.focus();
+		this.searchInput.select();
+		if (foldQuery(this.searchInput.value) !== this.searchedQuery) this.runSearch();
+	}
+
+	/** Hide the box and its highlights; the query stays for next time. */
+	private closeSearch(): void {
+		this.searchEl.addClass("djvu-rs-hidden");
+		this.clearSearch();
+		this.scroller.focus({ preventScroll: true });
+	}
+
+	private clearSearch(): void {
+		window.clearTimeout(this.searchTimer);
+		this.searchToken++;
+		this.searchedQuery = "";
+		this.searchDone = true;
+		this.hits = [];
+		this.hitsByPage.clear();
+		this.currentHit = -1;
+		for (const slot of this.slots) if (slot.hits.firstChild) slot.hits.empty();
+		this.searchEl?.removeClass("is-empty");
+		this.searchCount?.setText("");
+	}
+
+	/**
+	 * Find the query on every page, a slice at a time so typing stays smooth
+	 * on long books, and go to the first match from the current page on.
+	 */
+	private runSearch(): void {
+		const query = foldQuery(this.searchInput.value);
+		this.clearSearch();
+		this.searchedQuery = query;
+		if (!query || !this.doc) return;
+		this.searchDone = false;
+		const token = this.searchToken;
+		const start = this.currentPage - 1;
+		const count = this.slots.length;
+		let page = 0;
+		const step = () => {
+			if (token !== this.searchToken || !this.doc) return;
+			const until = performance.now() + 12;
+			const found: number[] = [];
+			while (page < count && performance.now() < until) {
+				const words = this.pageWords(page);
+				const hits = words ? findInPage(words, page, query) : [];
+				if (hits.length) {
+					this.hitsByPage.set(page, hits.map((_, k) => this.hits.length + k));
+					this.hits.push(...hits);
+					found.push(page);
+				}
+				page++;
+			}
+			this.searchDone = page >= count;
+			if (this.currentHit < 0) {
+				const next = this.hits.findIndex((hit) => hit.page >= start);
+				if (next >= 0) this.selectHit(next);
+				else if (this.searchDone && this.hits.length) this.selectHit(0);
+			}
+			for (const p of found) this.paintHits(p);
+			this.showCount();
+			if (!this.searchDone) window.setTimeout(step, 0);
+		};
+		step();
+	}
+
+	/** A page's words for searching, read from its text layer once. */
+	private pageWords(index: number): PageWords | undefined {
+		let words = this.words[index];
+		if (words || !this.doc) return words;
+		let temp: WasmPage | null = null;
+		try {
+			const page = this.pages[index] ?? (temp = this.doc.page(index));
+			const dpi = page.dpi() || 300;
+			const json = page.text_zones_json(dpi);
+			const zones: Zone[] = json ? JSON.parse(json) : [];
+			words = indexPage(zones, page.width_at(dpi) || 1, page.height_at(dpi) || 1);
+		} catch (error) {
+			console.error(`djvu-rs: text of page ${index + 1}`, error);
+			words = indexPage([], 1, 1);
+		} finally {
+			temp?.free();
+		}
+		this.words[index] = words;
+		return words;
+	}
+
+	private showCount(): void {
+		const total = this.hits.length;
+		const none = this.searchDone && total === 0 && this.searchedQuery !== "";
+		this.searchEl.toggleClass("is-empty", none);
+		if (!this.searchedQuery) this.searchCount.setText("");
+		else if (none) this.searchCount.setText("No results");
+		else this.searchCount.setText(`${this.currentHit + 1} of ${total}${this.searchDone ? "" : "…"}`);
+	}
+
+	private stepHit(direction: number): void {
+		if (foldQuery(this.searchInput.value) !== this.searchedQuery) {
+			this.runSearch();
+			return;
+		}
+		const total = this.hits.length;
+		if (!total) return;
+		const next = this.currentHit < 0 ? 0 : (this.currentHit + direction + total) % total;
+		this.selectHit(next);
+	}
+
+	private selectHit(index: number): void {
+		const previous = this.hits[this.currentHit];
+		this.currentHit = index;
+		const hit = this.hits[index];
+		if (previous && previous.page !== hit.page) this.paintHits(previous.page);
+		this.paintHits(hit.page);
+		this.revealHit(hit);
+		this.showCount();
+	}
+
+	/** Scroll a match into view, a third of the way down, unless it is already in view. */
+	private revealHit(hit: Hit): void {
+		const words = this.words[hit.page];
+		const slot = this.slots[hit.page];
+		if (!words || !slot) return;
+		const box = bands(words.boxes, hit.first, hit.last)[0];
+		if (!box) return;
+		const sx = (slot.w * this.zoom) / words.width;
+		const sy = (slot.h * this.zoom) / words.height;
+		const top = slot.el.offsetTop + box.t * sy;
+		const bottom = top + box.h * sy;
+		const left = slot.el.offsetLeft + box.l * sx;
+		const right = left + box.w * sx;
+		const s = this.scroller;
+		if (top < s.scrollTop || bottom > s.scrollTop + s.clientHeight) {
+			s.scrollTop = top - s.clientHeight / 3;
+		}
+		if (left < s.scrollLeft || right > s.scrollLeft + s.clientWidth) {
+			s.scrollLeft = left - s.clientWidth / 3;
+		}
+		this.updateCurrentPage();
+	}
+
+	/**
+	 * Highlight a drawn page's matches on their words' boxes, placed in
+	 * percent of the page so zooming needs no repaint.
+	 */
+	private paintHits(index: number): void {
+		const slot = this.slots[index];
+		if (!slot) return;
+		if (slot.hits.firstChild) slot.hits.empty();
+		const list = this.hitsByPage.get(index);
+		const words = this.words[index];
+		if (!list || !words || !slot.canvas) return;
+		for (const i of list) {
+			const hit = this.hits[i];
+			for (const b of bands(words.boxes, hit.first, hit.last)) {
+				const mark = slot.hits.createDiv({ cls: i === this.currentHit ? "djvu-rs-hit is-current" : "djvu-rs-hit" });
+				mark.style.left = `${(100 * b.l) / words.width}%`;
+				mark.style.top = `${(100 * b.t) / words.height}%`;
+				mark.style.width = `${(100 * b.w) / words.width}%`;
+				mark.style.height = `${(100 * b.h) / words.height}%`;
+			}
 		}
 	}
 

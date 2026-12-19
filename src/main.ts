@@ -50,6 +50,7 @@ export default class DjvuPlugin extends Plugin {
 					return true;
 				},
 			});
+		withView("search", "Search in file", (view) => view.openSearch());
 		withView("go-to-page", "Go to page", (view) => new PageModal(this.app, view).open());
 		withView("zoom-in", "Zoom in", (view) => view.zoomIn());
 		withView("zoom-out", "Zoom out", (view) => view.zoomOut());

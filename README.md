@@ -39,11 +39,13 @@ the words.
   page thumbnails. The outline is read from the NAVM chunk by a TypeScript
   port of djvu-rs's BZZ decoder, since the WebAssembly build does not expose
   it.
+- Search in the file's text (Ctrl/Cmd+F, /, or the search button): matches
+  are highlighted on their words' boxes; Enter and Shift+Enter, or n and N,
+  step through them. Case, accents and ligatures are ignored, and words
+  hyphenated across a line end are found whole.
 - Fit width, zoom in and out (also Ctrl+wheel), Go to page.
 - Remembers each file's page and zoom.
 - Inverts scans in a dark theme (can be turned off in the settings).
-
-Not yet: search inside the file.
 
 ## Build
 

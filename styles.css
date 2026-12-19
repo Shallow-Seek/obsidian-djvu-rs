@@ -266,3 +266,57 @@
 .djvu-rs-thumb.is-current .djvu-rs-thumb-label {
 	color: var(--text-normal);
 }
+
+/* ---------- search ---------- */
+
+.djvu-rs-hits {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+}
+
+.djvu-rs-hit {
+	position: absolute;
+	background: rgba(255, 170, 0, 0.3);
+	border-radius: 2px;
+}
+
+.djvu-rs-hit.is-current {
+	background: rgba(255, 110, 0, 0.5);
+	box-shadow: 0 0 0 2px rgba(255, 110, 0, 0.8);
+}
+
+.djvu-rs-search {
+	position: absolute;
+	top: 8px;
+	right: 20px;
+	z-index: 10;
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	padding: 4px;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	box-shadow: var(--shadow-s);
+}
+
+.djvu-rs-search-input {
+	width: 14em;
+	height: 26px;
+	font-size: var(--font-ui-small);
+}
+
+.djvu-rs-search.is-empty .djvu-rs-search-input {
+	border-color: var(--text-error);
+}
+
+.djvu-rs-search-count {
+	min-width: 5.5em;
+	padding: 0 6px;
+	text-align: center;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}

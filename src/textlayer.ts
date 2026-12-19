@@ -87,7 +87,7 @@ export function splitWords(zones: Zone[]): Zone[] {
 }
 
 /** True when b starts a new line after a. */
-function newLine(a: Zone, b: Zone): boolean {
+export function newLine(a: Zone, b: Zone): boolean {
 	const ca = a.y + a.h / 2;
 	const cb = b.y + b.h / 2;
 	return Math.abs(cb - ca) > Math.min(a.h, b.h) / 2 || b.x < a.x;
