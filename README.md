@@ -4,10 +4,15 @@ Opens `.djvu` and `.djv` files in Obsidian with the
 [djvu-rs](https://github.com/matyushkin/djvu-rs) decoder, compiled to
 WebAssembly and bundled in `main.js`. Nothing is fetched at runtime.
 
-The page's OCR text is laid over the scan word by word. Each word sits on the
-box the text layer gives it and is stretched to that box, so a selection
-highlights the words that are printed there, and copied text keeps its spaces
-and line breaks.
+Selection works as in a native reader: a selection covers whole words, and
+the highlight is drawn from each word's box in the file's text layer, so it
+sits on the printed words. Copied text keeps its spaces and line breaks.
+
+Pages are decoded only at a whole fraction or multiple of their own
+resolution (for a 300 dpi scan: 100, 150, 300, 600 dpi…) and scaled to the
+screen by the canvas. At other resolutions djvu-rs 0.46 draws the image a few
+percent too large while the text boxes stay exact, so highlights drift off
+the words.
 
 - Continuous scrolling; pages are decoded as they come into view.
 - Fit width, zoom in and out (also Ctrl+wheel), Go to page.

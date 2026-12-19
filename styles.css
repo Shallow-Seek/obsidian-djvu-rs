@@ -60,9 +60,26 @@
 	font-family: sans-serif;
 }
 
+/* The browser's own selection painting follows the stand-in font, so it is
+   hidden; the marks below are drawn from the words' boxes instead. */
 .djvu-rs-text ::selection {
 	color: transparent;
-	background: rgba(var(--interactive-accent-rgb, 120, 82, 238), 0.35);
+	background: transparent;
+}
+
+.djvu-rs-marks {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+}
+
+.djvu-rs-mark {
+	position: absolute;
+	background: rgba(255, 214, 0, 0.38);
+}
+
+.theme-dark .djvu-rs-mark {
+	background: rgba(255, 214, 0, 0.3);
 }
 
 .djvu-rs-page-label {

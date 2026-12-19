@@ -14,6 +14,21 @@ export interface Zone {
 
 const FONT_FAMILY = "sans-serif";
 
+/** A word's box in CSS pixels of its page. */
+export interface Box {
+	l: number;
+	t: number;
+	w: number;
+	h: number;
+}
+
+/**
+ * The OCR box of each word span. Highlights are drawn from these, not from
+ * the browser's painting of the stand-in text, so they cover exactly what the
+ * file says the word covers.
+ */
+export const wordBoxes = new WeakMap<Element, Box>();
+
 let measureCtx: CanvasRenderingContext2D | null = null;
 let fontRatio = 0;
 
@@ -113,6 +128,7 @@ export function buildTextLayer(layer: HTMLElement, zones: Zone[], scale: number,
 		span.style.fontSize = `${size}px`;
 		span.style.lineHeight = `${height}px`;
 		if (measured > 0) span.style.transform = `scaleX(${width / measured})`;
+		wordBoxes.set(span, { l: left, t: top, w: width, h: height });
 		frag.appendChild(span);
 		if (lineEnds && next) {
 			// The line break is a newline in its own span reaching from the end

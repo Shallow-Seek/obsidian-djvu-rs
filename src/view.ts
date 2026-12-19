@@ -1,6 +1,6 @@
 import { FileView, Notice, TFile, WorkspaceLeaf, debounce, setIcon } from "obsidian";
 import { openDocument, type WasmDocument, type WasmPage } from "./decoder";
-import { buildTextLayer, type Zone } from "./textlayer";
+import { buildTextLayer, wordBoxes, type Box, type Zone } from "./textlayer";
 import type DjvuPlugin from "./main";
 
 export const VIEW_TYPE = "djvu-rs-view";
@@ -16,11 +16,33 @@ interface PageSlot {
 	el: HTMLElement;
 	canvas: HTMLCanvasElement | null;
 	text: HTMLElement;
+	/** Selection highlights, drawn from the words' boxes. */
+	marks: HTMLElement;
 	/** Page size in points (1/72 in). */
 	w: number;
 	h: number;
 	/** Zoom the page was last drawn at; 0 when not drawn. */
 	drawn: number;
+}
+
+/**
+ * The resolution to decode a page at for `target` dpi on screen. djvu-rs draws
+ * the image geometrically exact only at a whole fraction or multiple of the
+ * page's own resolution; at others it comes out stretched by up to a few
+ * percent while the text boxes do not, which shows as highlights drifting off
+ * the words. So take the smallest such resolution at or above the target and
+ * let the canvas scale it, staying under MAX_RENDER_PIXELS (`points` is the
+ * page's area in points).
+ */
+export function renderDpi(native: number, target: number, points: number): number {
+	const fits = (dpi: number) => points * (dpi / 72) ** 2 <= MAX_RENDER_PIXELS;
+	const steps: number[] = [];
+	for (let k = 2; k <= 64; k++) if (native % k === 0) steps.push(native / k);
+	steps.reverse(); // ascending
+	for (let k = 1; k <= 8; k++) steps.push(native * k);
+	const usable = steps.filter(fits);
+	if (!usable.length) return steps[0] ?? native;
+	return usable.find((dpi) => dpi >= target) ?? usable[usable.length - 1];
 }
 
 export interface SavedPosition {
@@ -89,6 +111,8 @@ export class DjvuView extends FileView {
 		this.addAction("zoom-out", "Zoom out", () => this.zoomBy(1 / 1.2));
 
 		this.registerDomEvent(this.scroller, "scroll", () => this.onScroll());
+		this.registerDomEvent(document, "selectionchange", () => this.paintSoon());
+		this.registerDomEvent(this.scroller, "mouseup", () => this.snapToWords());
 		this.registerDomEvent(
 			this.scroller,
 			"wheel",
@@ -107,6 +131,8 @@ export class DjvuView extends FileView {
 	}
 
 	async onClose(): Promise<void> {
+		if (this.paintFrame) window.cancelAnimationFrame(this.paintFrame);
+		this.paintFrame = 0;
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
 		this.release();
@@ -185,8 +211,9 @@ export class DjvuView extends FileView {
 			const el = this.pagesEl.createDiv({ cls: "djvu-rs-page" });
 			el.dataset.page = String(i);
 			el.style.marginBottom = `${PAGE_GAP}px`;
+			const marks = el.createDiv({ cls: "djvu-rs-marks" });
 			const text = el.createDiv({ cls: "djvu-rs-text" });
-			this.slots.push({ el, canvas: null, text, w, h, drawn: 0 });
+			this.slots.push({ el, canvas: null, text, marks, w, h, drawn: 0 });
 			this.observer.observe(el);
 		}
 	}
@@ -345,9 +372,7 @@ export class DjvuView extends FileView {
 		const slot = this.slots[index];
 		const page = this.page(index);
 		const ratio = window.devicePixelRatio || 1;
-		let dpi = Math.max(1, Math.round(72 * this.zoom * ratio));
-		const area = slot.w * slot.h * (dpi / 72) ** 2;
-		if (area > MAX_RENDER_PIXELS) dpi = Math.max(1, Math.floor(dpi * Math.sqrt(MAX_RENDER_PIXELS / area)));
+		const dpi = renderDpi(page.dpi() || 300, 72 * this.zoom * ratio, slot.w * slot.h);
 		try {
 			const width = page.width_at(dpi);
 			const height = page.height_at(dpi);
@@ -358,13 +383,14 @@ export class DjvuView extends FileView {
 			canvas.height = height;
 			canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
 			if (!slot.canvas) {
-				slot.el.insertBefore(canvas, slot.text);
+				slot.el.insertBefore(canvas, slot.marks);
 				slot.canvas = canvas;
 			}
 			const json = page.text_zones_json(dpi);
 			const zones: Zone[] = json ? JSON.parse(json) : [];
 			buildTextLayer(slot.text, zones, (slot.w * this.zoom) / width, slot.w * this.zoom);
 			slot.drawn = this.zoom;
+			this.paintSoon();
 		} catch (error) {
 			console.error(`djvu-rs: page ${index + 1}`, error);
 			slot.drawn = this.zoom;
@@ -385,6 +411,7 @@ export class DjvuView extends FileView {
 				slot.canvas.remove();
 				slot.canvas = null;
 				slot.text.empty();
+				slot.marks.empty();
 				slot.drawn = 0;
 				if (this.pages[i]) {
 					this.pages[i].free();
@@ -392,6 +419,110 @@ export class DjvuView extends FileView {
 				}
 			}
 		});
+	}
+
+	// ---------- selection ----------
+
+	private paintFrame = 0;
+
+	private paintSoon(): void {
+		if (this.paintFrame) return;
+		this.paintFrame = window.requestAnimationFrame(() => {
+			this.paintFrame = 0;
+			this.paintSelection();
+		});
+	}
+
+	/** The selection inside this view, if any. */
+	private selectedRange(): Range | null {
+		const sel = this.scroller.ownerDocument.getSelection();
+		if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+		const range = sel.getRangeAt(0);
+		return range.intersectsNode(this.pagesEl) ? range : null;
+	}
+
+	/** True when `range` covers at least one letter of the word in `span`. */
+	private static coversWord(range: Range, span: Element): boolean {
+		if (!range.intersectsNode(span)) return false;
+		const node = span.firstChild;
+		if (!node) return false;
+		const word = (node.textContent ?? "").trimEnd().length;
+		if (range.endContainer === node && range.endOffset === 0) return false;
+		if (range.startContainer === node && range.startOffset >= word) return false;
+		return true;
+	}
+
+	/**
+	 * Fill the boxes of the selected words, whole words as Thinread does,
+	 * joining neighbours on a line into one band.
+	 */
+	private paintSelection(): void {
+		const range = this.selectedRange();
+		for (const slot of this.slots) {
+			if (slot.marks.firstChild) slot.marks.empty();
+			if (!range || !slot.text.firstChild || !range.intersectsNode(slot.text)) continue;
+			let band: Box | null = null;
+			const bands: Box[] = [];
+			for (const span of Array.from(slot.text.children)) {
+				const box = wordBoxes.get(span);
+				if (!box || !DjvuView.coversWord(range, span)) continue;
+				const sameLine =
+					band &&
+					Math.abs(box.t + box.h / 2 - (band.t + band.h / 2)) < Math.min(box.h, band.h) / 2 &&
+					box.l >= band.l + band.w - box.h;
+				if (band && sameLine) {
+					const top = Math.min(band.t, box.t);
+					const bottom = Math.max(band.t + band.h, box.t + box.h);
+					band.w = Math.max(band.l + band.w, box.l + box.w) - band.l;
+					band.t = top;
+					band.h = bottom - top;
+				} else {
+					band = { ...box };
+					bands.push(band);
+				}
+			}
+			for (const b of bands) {
+				const mark = slot.marks.createDiv({ cls: "djvu-rs-mark" });
+				mark.style.left = `${b.l}px`;
+				mark.style.top = `${b.t}px`;
+				mark.style.width = `${b.w}px`;
+				mark.style.height = `${b.h}px`;
+			}
+		}
+	}
+
+	/** After a drag, widen the selection to whole words so a copy matches the marks. */
+	private snapToWords(): void {
+		const sel = this.scroller.ownerDocument.getSelection();
+		const range = this.selectedRange();
+		if (!sel || !range) return;
+		const wordOf = (node: Node): Element | null => {
+			const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : (node as Element);
+			return el && wordBoxes.has(el) ? el : null;
+		};
+		const start = wordOf(range.startContainer);
+		const end = wordOf(range.endContainer);
+		let changed = false;
+		const snapped = range.cloneRange();
+		if (start?.firstChild && range.startOffset > 0) {
+			const len = (start.textContent ?? "").trimEnd().length;
+			if (range.startOffset < len) {
+				snapped.setStart(start.firstChild, 0);
+				changed = true;
+			}
+		}
+		if (end?.firstChild && range.endOffset > 0) {
+			const len = (end.textContent ?? "").trimEnd().length;
+			if (range.endOffset < len) {
+				snapped.setEnd(end.firstChild, len);
+				changed = true;
+			}
+		}
+		if (!changed) return;
+		const backward =
+			sel.anchorNode === range.endContainer && sel.anchorOffset === range.endOffset && !range.collapsed;
+		if (backward) sel.setBaseAndExtent(snapped.endContainer, snapped.endOffset, snapped.startContainer, snapped.startOffset);
+		else sel.setBaseAndExtent(snapped.startContainer, snapped.startOffset, snapped.endContainer, snapped.endOffset);
 	}
 
 	get pageCount(): number {
