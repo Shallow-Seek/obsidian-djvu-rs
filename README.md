@@ -17,7 +17,7 @@ the words.
 - Continuous scrolling; pages are decoded as they come into view.
 - A page box in the title bar, beside the zoom buttons: type a page and
   press Enter to go there.
-- A sidebar (button in the title bar) with the file's table of contents and
+- A sidebar (button at the far left of the title bar) with the file's table of contents and
   page thumbnails. The outline is read from the NAVM chunk by a TypeScript
   port of djvu-rs's BZZ decoder, since the WebAssembly build does not expose
   it.

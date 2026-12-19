@@ -73,6 +73,7 @@ export class DjvuView extends FileView {
 	private pageInput!: HTMLInputElement;
 	private pageTotal!: HTMLElement;
 	private sidebar!: Sidebar;
+	private sidebarButton: HTMLElement | null = null;
 	private zoom = 1;
 	private fitWidth = true;
 	private visible = new Set<number>();
@@ -125,7 +126,7 @@ export class DjvuView extends FileView {
 		this.addAction("maximize", "Fit width", () => this.setFitWidth());
 		this.addAction("zoom-in", "Zoom in", () => this.zoomBy(1.2));
 		this.addAction("zoom-out", "Zoom out", () => this.zoomBy(1 / 1.2));
-		this.addAction("sidebar-left", "Contents and thumbnails", () => this.toggleSidebar());
+		this.buildSidebarButton();
 		this.buildPageBox();
 
 		this.registerDomEvent(this.scroller, "scroll", () => this.onScroll());
@@ -456,6 +457,28 @@ export class DjvuView extends FileView {
 
 	// ---------- title bar and sidebar ----------
 
+	/**
+	 * The sidebar button, at the far left of the title bar before the back and
+	 * forward arrows, on the side the sidebar opens.
+	 */
+	private buildSidebarButton(): void {
+		const left = this.containerEl.querySelector(".view-header-left");
+		if (!left) {
+			this.addAction("sidebar-left", "Contents and thumbnails", () => this.toggleSidebar());
+			return;
+		}
+		const button = createEl("button", {
+			cls: "clickable-icon view-action djvu-rs-sidebar-button",
+			attr: { "aria-label": "Contents and thumbnails" },
+		});
+		setIcon(button, "sidebar-left");
+		this.sidebarButton = button;
+		button.toggleClass("is-active", this.contentEl.hasClass("djvu-rs-with-sidebar"));
+		left.insertBefore(button, left.querySelector(".view-header-nav-buttons"));
+		this.registerDomEvent(button, "click", () => this.toggleSidebar());
+		this.register(() => button.remove());
+	}
+
 	/** The page number box, in the title bar left of the buttons. */
 	private buildPageBox(): void {
 		const actions = this.containerEl.querySelector(".view-actions") ?? this.contentEl;
@@ -490,6 +513,7 @@ export class DjvuView extends FileView {
 
 	private setSidebarOpen(open: boolean): void {
 		this.contentEl.toggleClass("djvu-rs-with-sidebar", open);
+		this.sidebarButton?.toggleClass("is-active", open);
 		if (open) this.sidebar.markCurrent(this.currentPage - 1, true);
 	}
 
