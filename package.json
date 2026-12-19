@@ -1,6 +1,6 @@
 {
   "name": "obsidian-djvu-rs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DjVu reader for Obsidian built on the djvu-rs WebAssembly decoder, with a text layer that lines up with the scan.",
   "main": "main.js",
   "private": true,
