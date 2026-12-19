@@ -4,6 +4,24 @@ Opens `.djvu` and `.djv` files in Obsidian with the
 [djvu-rs](https://github.com/matyushkin/djvu-rs) decoder, compiled to
 WebAssembly and bundled in `main.js`. Nothing is fetched at runtime.
 
+## Why
+
+Selecting text in a scanned DjVu book in Obsidian, with a viewer built on
+DjVu.js. The highlight misses the printed words: it sits too high, stops
+short, and runs off the end of the lines.
+
+![Text selection in an Obsidian DjVu viewer built on DjVu.js: the highlight is misaligned with the words](docs/djvujs-selection.png)
+
+The same page in [Thinread](https://github.com/Shallow-Seek/thinread), a
+desktop reader that uses the djvu-rs crate. The highlight covers exactly the
+selected words.
+
+![The same selection in Thinread with djvu-rs: the highlight covers the words exactly](docs/thinread-selection.png)
+
+This plugin brings djvu-rs into Obsidian to get the second result there.
+
+## How it works
+
 Selection works as in a native reader: a selection covers whole words, and
 the highlight is drawn from each word's box in the file's text layer, so it
 sits on the printed words. Copied text keeps its spaces and line breaks.
