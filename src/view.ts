@@ -84,6 +84,8 @@ export class DjvuView extends FileView {
 	private resizeObserver: ResizeObserver | null = null;
 	private drawTimer = 0;
 	private loadToken = 0;
+	/** A page asked for (by a link) before the file finished loading. */
+	private pendingPage = 0;
 
 	private searchEl!: HTMLElement;
 	private searchInput!: HTMLInputElement;
@@ -212,12 +214,35 @@ export class DjvuView extends FileView {
 		this.fitWidth = !saved || saved.zoom === null;
 		this.applyZoom(this.fitWidth || !saved?.zoom ? this.fitZoom() : saved.zoom);
 		if (saved) this.scrollToPage(saved.page, saved.within);
+		if (this.pendingPage) this.scrollToPage(this.pendingPage);
+		this.pendingPage = 0;
 		this.updateCurrentPage();
 	}
 
 	async onUnloadFile(file: TFile): Promise<void> {
 		this.savePosition(file.path);
 		this.release();
+	}
+
+	/**
+	 * A page to show, from a link: { page: N } (as other plugins pass it) or
+	 * { subpath: "#page=N" } (as Obsidian passes [[book.djvu#page=N]]).
+	 */
+	setEphemeralState(state: unknown): void {
+		super.setEphemeralState(state);
+		const s = (state ?? {}) as { page?: unknown; subpath?: unknown };
+		let page = Number(s.page) || 0;
+		if (!page && typeof s.subpath === "string") {
+			const m = /(?:^#|[#&])page=(\d+)/.exec(s.subpath);
+			if (m) page = Number(m[1]);
+		}
+		if (!page) return;
+		if (this.doc && this.slots.length) this.scrollToPage(page);
+		else this.pendingPage = page;
+	}
+
+	getEphemeralState(): Record<string, unknown> {
+		return { ...super.getEphemeralState(), page: this.currentPage };
 	}
 
 	/** Called by the plugin when the invert setting or theme changes. */

@@ -45,6 +45,8 @@ the words.
   hyphenated across a line end are found whole.
 - Fit width, zoom in and out (also Ctrl+wheel), Go to page.
 - Remembers each file's page and zoom.
+- Links open at a page: `[[book.djvu#page=42]]`, or `{ page: 42 }` as the
+  ephemeral state from another plugin.
 - Inverts scans in a dark theme (can be turned off in the settings).
 
 ## Build
